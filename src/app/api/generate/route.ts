@@ -1,4 +1,8 @@
 import { after } from 'next/server';
+import { and, eq } from 'drizzle-orm';
+import { db } from '@/lib/db';
+import { listings } from '@/lib/db/schema';
+import { getAnonSessionId } from '@/lib/session';
 import { isPlatform } from '@/lib/platforms';
 import { persistGeneratedCopy } from '@/lib/actions/listings';
 import { streamListing } from '@/lib/ai/generate-listing';
@@ -29,6 +33,28 @@ export async function POST(request: Request): Promise<Response> {
         { error: 'Invalid platform' },
         { status: 400 }
       );
+    }
+
+    // Ownership guard BEFORE the Gemini call. dbId is fully client-controlled,
+    // so a request naming someone else's listing must be rejected here — both
+    // to close the IDOR write path and so a foreign/forged id never burns our
+    // AI quota (mirrors /api/extract's cheap-guard-before-expensive-call order).
+    // Resolve the session in the route handler where the cookie is guaranteed
+    // readable, then thread it into persistGeneratedCopy — the after() callback
+    // runs post-response, where request-scoped cookie APIs are unreliable.
+    // 404 (not 403): stay consistent with the detail page and never act as an
+    // existence oracle — "not yours" is indistinguishable from "doesn't exist".
+    const sessionId = await getAnonSessionId();
+    if (!sessionId) {
+      return Response.json({ error: 'Not found' }, { status: 404 });
+    }
+    const [owned] = await db
+      .select({ id: listings.id })
+      .from(listings)
+      .where(and(eq(listings.id, dbId), eq(listings.anonymousSessionId, sessionId)))
+      .limit(1);
+    if (!owned) {
+      return Response.json({ error: 'Not found' }, { status: 404 });
     }
 
     const result = streamListing(platform, prompt);
@@ -81,7 +107,7 @@ export async function POST(request: Request): Promise<Response> {
           if (succeeded && content.length > 0) {
             after(async () => {
               try {
-                await persistGeneratedCopy(dbId, platform, content);
+                await persistGeneratedCopy(dbId, platform, content, sessionId);
               } catch (dbErr) {
                 console.error(`Failed to persist ${platform} copy for ${dbId}:`, dbErr);
               }

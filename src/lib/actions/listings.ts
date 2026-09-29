@@ -89,10 +89,15 @@ export async function updateListingMetadata(
 // runs inside the UPDATE's row-level lock, so concurrent writes each merge
 // against the locked value — no read-modify-write race window where one
 // platform's content overwrites another's.
+// sessionId is passed in (not read here): this runs inside the route's after()
+// callback, past response completion, where request-scoped cookie APIs are
+// unreliable. The caller resolves it while the cookie is still readable and
+// already verified ownership before streaming — this WHERE is defense in depth.
 export async function persistGeneratedCopy(
   dbId: string,
   platform: Platform,
   content: string,
+  sessionId: string,
 ): Promise<void> {
   const fragment = JSON.stringify({ [platform]: { content } });
 
@@ -102,7 +107,7 @@ export async function persistGeneratedCopy(
       generatedCopies: sql`COALESCE(${listings.generatedCopies}, '{}'::jsonb) || ${fragment}::jsonb`,
       updatedAt: new Date(),
     })
-    .where(eq(listings.id, dbId));
+    .where(and(eq(listings.id, dbId), eq(listings.anonymousSessionId, sessionId)));
 
   // The lifecycle transition to 'generated' is owned by markListingAsGenerated
   // (fired once all selected platforms succeed). Don't flip status per-platform
@@ -114,6 +119,13 @@ export async function persistGeneratedCopy(
 // stream reaches 'success'. Separates per-platform JSONB merging from the
 // row-level state machine so a partial generation never claims completion.
 export async function markListingAsGenerated(listingId: string): Promise<void> {
+  // Called directly from the client hook (not inside after()), so the cookie is
+  // readable here. Scope to the caller's session so one visitor can't flip
+  // another's row to 'generated' by guessing its id — same pattern as
+  // updateListingMetadata / deleteListing.
+  const sessionId = await getAnonSessionId();
+  if (!sessionId) return;
+
   await db
     .update(listings)
     .set({
@@ -121,7 +133,7 @@ export async function markListingAsGenerated(listingId: string): Promise<void> {
       imageStatus: 'processed',
       updatedAt: new Date(),
     })
-    .where(eq(listings.id, listingId));
+    .where(and(eq(listings.id, listingId), eq(listings.anonymousSessionId, sessionId)));
 
   revalidatePath('/dashboard');
 }
