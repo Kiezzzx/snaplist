@@ -1,17 +1,21 @@
 import { after } from 'next/server';
 import { and, eq } from 'drizzle-orm';
+import { createUIMessageStreamResponse, type UIMessageChunk } from 'ai';
 import { db } from '@/lib/db';
 import { listings } from '@/lib/db/schema';
 import { getAnonSessionId } from '@/lib/session';
 import { isPlatform } from '@/lib/platforms';
 import { persistGeneratedCopy } from '@/lib/actions/listings';
 import { streamListing } from '@/lib/ai/generate-listing';
+import { classifyModelError } from '@/lib/ai/model-error';
 
 interface GenerateRequestBody {
   prompt: string;
   platform: string;
   dbId?: string;
 }
+
+const TEXT_ID = 'copy';
 
 export async function POST(request: Request): Promise<Response> {
   try {
@@ -57,87 +61,104 @@ export async function POST(request: Request): Promise<Response> {
       return Response.json({ error: 'Not found' }, { status: 404 });
     }
 
-    const result = streamListing(platform, prompt);
+    // Cancels the model call when the client goes away, whether that surfaces as
+    // the request aborting or as the response body being cancelled.
+    const cancellation = new AbortController();
+    const abortSignal = AbortSignal.any([request.signal, cancellation.signal]);
 
-    // Await the first token before committing to HTTP 200.
-    // If Gemini returns 429 or another API error, it throws here and
-    // the outer catch returns a proper HTTP error response.
-    const iter = result.textStream[Symbol.asyncIterator]() as AsyncIterator<string>;
-    const first = await iter.next();
+    // fullStream, not textStream: textStream drops `error` parts, which would
+    // make a Gemini failure look like an empty, successful stream.
+    const parts = streamListing(platform, prompt, abortSignal).fullStream.getReader();
 
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream<Uint8Array>({
+    // Wait for the first text delta before committing to HTTP 200, so an
+    // upstream failure up to that point still returns its real status.
+    let firstDelta = '';
+    while (!firstDelta) {
+      const { done, value: part } = await parts.read();
+      if (abortSignal.aborted) {
+        // Nobody is listening any more; 499 = client closed request.
+        return new Response(null, { status: 499 });
+      }
+      if (done || part.type === 'finish') throw new Error('Model finished without any text');
+      if (part.type === 'error') throw part.error;
+      if (part.type === 'text-delta') firstDelta = part.text;
+    }
+
+    let bodyCancelled = false;
+    const stream = new ReadableStream<UIMessageChunk>({
       async start(controller) {
-        let streamedAny = false;
-        let content = '';
-        let succeeded = true;
+        let content = firstDelta;
         try {
-          if (!first.done) {
-            controller.enqueue(encoder.encode(first.value));
-            content += first.value;
-            streamedAny = true;
-          }
+          controller.enqueue({ type: 'start' });
+          controller.enqueue({ type: 'text-start', id: TEXT_ID });
+          controller.enqueue({ type: 'text-delta', id: TEXT_ID, delta: firstDelta });
+
           for (;;) {
-            const chunk = await iter.next();
-            if (chunk.done) break;
-            controller.enqueue(encoder.encode(chunk.value));
-            content += chunk.value;
-            streamedAny = true;
+            const { done, value: part } = await parts.read();
+            if (abortSignal.aborted) break;
+            if (done) throw new Error('Model stream ended without a finish part');
+            if (part.type === 'error') throw part.error;
+            if (part.type === 'text-delta') {
+              content += part.text;
+              controller.enqueue({ type: 'text-delta', id: TEXT_ID, delta: part.text });
+            } else if (part.type === 'finish') {
+              // 'length', 'content-filter', etc. mean the copy is incomplete.
+              if (part.finishReason !== 'stop') {
+                throw new Error(`Model stopped early: ${part.finishReason}`);
+              }
+              // Only complete copy reaches this point. `after` extends the
+              // serverless function's lifetime past response completion.
+              after(async () => {
+                try {
+                  await persistGeneratedCopy(dbId, platform, content, sessionId);
+                } catch (dbErr) {
+                  console.error(`Failed to persist ${platform} copy for ${dbId}:`, dbErr);
+                }
+              });
+              controller.enqueue({ type: 'text-end', id: TEXT_ID });
+              controller.enqueue({ type: 'finish' });
+              break;
+            }
           }
         } catch (err) {
-          // Mid-stream failure: HTTP 200 is already committed, so we can't switch
-          // to an error status code. Surface the failure to the client as a visible
-          // sentinel rather than silently truncating — otherwise the UI would render
-          // partial output and label it "Generation complete".
-          console.error('Generate stream mid-stream error:', err);
-          succeeded = false;
-          const marker = streamedAny
-            ? '\n\n[ERROR: stream interrupted — please regenerate]'
-            : '[ERROR: generation failed — please regenerate]';
-          try {
-            controller.enqueue(encoder.encode(marker));
-          } catch {
-            // controller already closed; nothing we can do
-          }
-        } finally {
-          controller.close();
-          // Persist after the client gets the full stream — `after` extends the
-          // serverless function's lifetime past response completion. Skip on
-          // failure so partial/errored output never gets saved as "the listing copy".
-          if (succeeded && content.length > 0) {
-            after(async () => {
-              try {
-                await persistGeneratedCopy(dbId, platform, content, sessionId);
-              } catch (dbErr) {
-                console.error(`Failed to persist ${platform} copy for ${dbId}:`, dbErr);
-              }
-            });
+          // A cancelled client can't receive an event, and it isn't a failure.
+          if (!abortSignal.aborted) {
+            console.error('Generate stream mid-stream error:', err);
+            // Only the stable code goes out; the raw error stays in the log.
+            controller.enqueue({ type: 'error', errorText: classifyModelError(err).code });
+            // Stop a model call that may still be running behind the failure.
+            cancellation.abort();
           }
         }
+        // Already closed if the body was cancelled; closing it again would throw.
+        if (!bodyCancelled) controller.close();
+      },
+      cancel() {
+        bodyCancelled = true;
+        cancellation.abort();
       },
     });
 
-    return new Response(stream, {
-      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-    });
+    // Adds the SSE framing, the trailing [DONE] and UI_MESSAGE_STREAM_HEADERS.
+    return createUIMessageStreamResponse({ stream });
   } catch (error) {
     console.error('Generate API error:', error);
-    const msg = error instanceof Error ? error.message : '';
-    if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    const { status, code } = classifyModelError(error);
+    if (code === 'RATE_LIMIT') {
       return Response.json(
         { error: 'Rate limit exceeded. Please wait and try again.' },
-        { status: 429 }
+        { status }
       );
     }
-    if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('overloaded')) {
+    if (code === 'MODEL_UNAVAILABLE') {
       return Response.json(
         { error: 'Model temporarily unavailable. Please retry.' },
-        { status: 503 }
+        { status }
       );
     }
     return Response.json(
       { error: 'Generation failed' },
-      { status: 500 }
+      { status }
     );
   }
 }

@@ -38,7 +38,9 @@ jobs:
 
   e2e-tests:
     needs: unit-tests
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.60 has no browser builds for ubuntu-latest (26.04).
+    # Go back to ubuntu-latest once Playwright is upgraded to a version that does.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       # Blank Upstash creds => fail-open rate limiting, matching the local test

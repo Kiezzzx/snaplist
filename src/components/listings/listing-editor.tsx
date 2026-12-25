@@ -4,6 +4,7 @@ import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useCompletion } from '@ai-sdk/react';
 import type { Platform, ProductMetadata } from '@/lib/types';
 import { PLATFORM_META, PLATFORM_STAGGER_MS } from '@/lib/platforms';
+import { fetchCompleteStream } from '@/lib/ai/stream-guard';
 
 // Height measurement must run BEFORE paint: when a hidden tab (display:none,
 // scrollHeight=0) becomes active, an after-paint useEffect would let the browser
@@ -55,6 +56,9 @@ export function ListingEditor({
 }: ListingEditorProps) {
   const [copied, setCopied] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
+  // True between a new trigger and its staggered request. Shown as loading, so a
+  // previous run's Retry button can't start a second request in that gap.
+  const [isQueued, setIsQueued] = useState(false);
   // null = user hasn't edited yet (display falls back to completion);
   // string = user's edited buffer.
   const [userEdits, setUserEdits] = useState<string | null>(null);
@@ -71,7 +75,7 @@ export function ListingEditor({
   const { completion, complete, stop, isLoading, error, setCompletion } = useCompletion({
     api: '/api/generate',
     body: { platform, dbId },
-    streamProtocol: 'text',
+    fetch: fetchCompleteStream,
     onFinish: () => {
       onStatusChange(platform, 'success');
     },
@@ -82,6 +86,17 @@ export function ListingEditor({
       onStatusChange(platform, 'error');
     },
   });
+
+  // useCompletion doesn't abort on unmount, so do it here. `stop` changes identity
+  // with every request; the ref lets the cleanup reach the latest one.
+  const stopRef = useRef(stop);
+  useEffect(() => {
+    stopRef.current = stop;
+  }, [stop]);
+  useEffect(() => () => stopRef.current(), []);
+
+  // Partial text from a failed run is hidden, so it must not be copyable either.
+  const copyDisabled = isLoading || !completion || !!error;
 
   // Measure intrinsic content height when stream ends, content changes, or this
   // editor's tab becomes visible. `isActive` is critical: hidden tabs sit inside
@@ -110,6 +125,7 @@ export function ListingEditor({
       setCompletion('');
     }
     setUserEdits(null);
+    setIsQueued(true);
     stop();
     onStatusChange(platform, 'loading');
 
@@ -127,6 +143,7 @@ export function ListingEditor({
           if (activeTriggerRef.current !== myTrigger) return;
           setIsRegenerating(false);
         });
+      setIsQueued(false); // complete() has already set isLoading
     }, PLATFORM_STAGGER_MS[platform]);
 
     return () => clearTimeout(timer);
@@ -157,11 +174,11 @@ export function ListingEditor({
         </div>
         <button
           onClick={handleCopy}
-          disabled={isLoading || !completion}
+          disabled={copyDisabled}
           className={`
             border px-4 py-2 font-mono text-[10px] uppercase tracking-widest transition-colors
             ${
-              isLoading || !completion
+              copyDisabled
                 ? 'cursor-not-allowed border-gray-200 text-gray-300'
                 : copied
                   ? 'border-[#E8421A] bg-[#E8421A] text-white'
@@ -175,7 +192,7 @@ export function ListingEditor({
 
       {/* Content area */}
       <div className="relative">
-        {isLoading && !completion ? (
+        {(isLoading || isQueued) && !completion ? (
           <div className="flex h-full flex-col items-center justify-center py-24">
             {/* Loading animation */}
             <div className="mb-6 flex gap-2">

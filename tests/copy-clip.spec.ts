@@ -50,20 +50,30 @@ async function installFetchMock(page: Page): Promise<void> {
         } catch {}
         const text = fakeCopy(platform);
         const encoder = new TextEncoder();
+        // Same SSE framing as the real route (ECL §3.B).
+        const send = (controller: ReadableStreamDefaultController, event: object | '[DONE]') =>
+          controller.enqueue(
+            encoder.encode(`data: ${event === '[DONE]' ? event : JSON.stringify(event)}\n\n`),
+          );
         const chunks = text.match(/[\s\S]{1,40}/g) ?? [text];
         const stream = new ReadableStream({
           async start(controller) {
+            send(controller, { type: 'start' });
+            send(controller, { type: 'text-start', id: 'copy' });
             for (const c of chunks) {
-              controller.enqueue(encoder.encode(c));
+              send(controller, { type: 'text-delta', id: 'copy', delta: c });
               await new Promise((r) => setTimeout(r, 25));
             }
+            send(controller, { type: 'text-end', id: 'copy' });
+            send(controller, { type: 'finish' });
+            send(controller, '[DONE]');
             controller.close();
           },
         });
         return Promise.resolve(
           new Response(stream, {
             status: 200,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            headers: { 'Content-Type': 'text/event-stream' },
           }),
         );
       }
