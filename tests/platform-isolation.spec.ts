@@ -9,10 +9,10 @@ import { uploadFixture } from './helpers';
 // see use-listing-generation.ts).
 //
 // Patches window.fetch (like copy-clip.spec.ts) rather than page.route because
-// the failure is MID-STREAM: Facebook streams one chunk then the body errors
-// (controller.error). route.fulfill can only send a complete response, so it
-// can't reproduce a stream that starts OK and then dies — the exact shape a
-// real dropped/500'd SSE connection takes. eBay + Rednote stream to completion.
+// the failure is MID-STREAM: Facebook streams one delta, then an SSE `error`
+// event. route.fulfill can only send a complete response at once, so it can't
+// reproduce text that arrives, renders, and then fails. eBay + Rednote stream to
+// completion. Connections that drop without an event: see generate-sse.spec.ts.
 async function installFetchMock(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const realFetch = window.fetch.bind(window);
@@ -53,31 +53,42 @@ async function installFetchMock(page: Page): Promise<void> {
           platform = JSON.parse((init?.body as string) ?? '{}').platform ?? platform;
         } catch {}
         const encoder = new TextEncoder();
+        // Same SSE framing as the real route (ECL §3.B).
+        const send = (controller: ReadableStreamDefaultController, event: object | '[DONE]') =>
+          controller.enqueue(
+            encoder.encode(`data: ${event === '[DONE]' ? event : JSON.stringify(event)}\n\n`),
+          );
         const failMidStream = platform === 'Facebook';
         const text = fakeCopy(platform);
         const chunks = text.match(/[\s\S]{1,40}/g) ?? [text];
         const stream = new ReadableStream({
           async start(controller) {
-            // Facebook: emit one real chunk so the stream is genuinely in
-            // flight, then kill the body. The consumer (useCompletion) is
-            // mid-read when it dies — a true per-platform mid-stream failure.
+            send(controller, { type: 'start' });
+            send(controller, { type: 'text-start', id: 'copy' });
+            // Facebook: emit one real delta so the stream is genuinely in
+            // flight, then fail the way the route reports a dead model call.
             if (failMidStream) {
-              controller.enqueue(encoder.encode(chunks[0]));
+              send(controller, { type: 'text-delta', id: 'copy', delta: chunks[0] });
               await new Promise((r) => setTimeout(r, 25));
-              controller.error(new Error('Simulated upstream 500 (Facebook)'));
+              send(controller, { type: 'error', errorText: 'STREAM_INTERRUPTED' });
+              send(controller, '[DONE]');
+              controller.close();
               return;
             }
             for (const c of chunks) {
-              controller.enqueue(encoder.encode(c));
+              send(controller, { type: 'text-delta', id: 'copy', delta: c });
               await new Promise((r) => setTimeout(r, 15));
             }
+            send(controller, { type: 'text-end', id: 'copy' });
+            send(controller, { type: 'finish' });
+            send(controller, '[DONE]');
             controller.close();
           },
         });
         return Promise.resolve(
           new Response(stream, {
             status: 200,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            headers: { 'Content-Type': 'text/event-stream' },
           }),
         );
       }

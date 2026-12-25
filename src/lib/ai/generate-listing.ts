@@ -78,7 +78,11 @@ Write entirely in English.
 Output ONLY the listing content. No conversational filler.`,
 };
 
-export function streamListing(platform: Platform, metadataPrompt: string) {
+export function streamListing(
+  platform: Platform,
+  metadataPrompt: string,
+  abortSignal: AbortSignal,
+) {
   const fullPrompt = `Based on the following product metadata, write a listing for ${platform}:
 
 ${metadataPrompt}
@@ -89,5 +93,10 @@ Write the listing now.`;
     model: google('gemini-3.1-flash-lite'),
     system: systemPrompts[platform],
     prompt: fullPrompt,
+    abortSignal,
+    maxRetries: 1,
+    // The route handles and logs `error` parts itself; the SDK default would
+    // print every failure a second time.
+    onError: () => {},
   });
 }

@@ -65,8 +65,9 @@ The interesting parts of this project aren't the CRUD — they're the failure pa
 - **Streaming errors surface as real HTTP status codes.** `/api/generate` awaits the
   first token *before* committing to `200`, so a Gemini `429`/`503` returns a proper
   error status instead of a truncated success. If a stream dies mid-flight — after
-  `200` is already sent and the status can no longer change — it appends a visible
-  sentinel rather than silently truncating and labelling partial copy "complete".
+  `200` is already sent and the status can no longer change — it sends an SSE `error`
+  event, and the client treats any stream that ends without `finish` as a failure, so
+  partial copy is never labelled "complete".
 - **Fail-open rate limiting.** If Upstash is slow or unreachable, `checkRateLimit`
   resolves as *allowed*. A limiter outage must never take down a core upload; the
   guard is protective, not load-bearing. Unit-tested for both the throwing and the
@@ -105,7 +106,7 @@ The interesting parts of this project aren't the CRUD — they're the failure pa
 1. **Upload** — Image compressed client-side to <3MB (max 1024px edge, webp).
 2. **Extract** — Gemini 3.1 Flash-Lite returns category, brand, model, condition, suggested AUD price, notes.
 3. **Review** — User edits the AI-prefilled form. Edits are sticky; late AI responses never overwrite user input (`DirtyState`).
-4. **Generate** — Three parallel text streams (`text/plain`) produce platform-specific copy with isolated state per tab.
+4. **Generate** — Three parallel SSE streams (`text/event-stream`) produce platform-specific copy with isolated state per tab.
 
 ## Architecture
 
@@ -138,7 +139,7 @@ flowchart TB
         direction TB
         EX["POST /api/extract<br/>413 guard → rate limit → AI"]
         SHARP["sharp thumbnail<br/>(parallel with AI)"]
-        GEN["POST /api/generate<br/>streamText → ReadableStream"]
+        GEN["POST /api/generate<br/>streamText → SSE events"]
         ACT["server actions<br/>create / persist / mark"]
         AFTER["after() — persist copy<br/>post-response"]
     end
@@ -169,7 +170,7 @@ flowchart TB
     E1 & E2 & E3 -->|"POST {prompt, platform, dbId}"| GEN
     GEN -->|streamText| GEM
     GEM -.->|tokens| GEN
-    GEN ==>|"text/plain token stream"| E1 & E2 & E3
+    GEN ==>|"SSE: text-delta … finish / error"| E1 & E2 & E3
     GEN --> AFTER
     AFTER -->|persistGeneratedCopy| NEON
 ```
@@ -179,8 +180,8 @@ flowchart TB
 The generate route deliberately **awaits the first token before committing to
 HTTP 200**, so a Gemini `429`/`503` surfaces as a real error status instead of a
 truncated 200. Persistence happens *after* the client has the full stream, via
-`after()`, and is skipped on mid-stream failure so partial copy never gets saved
-as "the listing".
+`after()`, and is skipped on mid-stream failure or client abort so partial copy
+never gets saved as "the listing".
 
 ```mermaid
 sequenceDiagram
@@ -192,13 +193,18 @@ sequenceDiagram
     C->>G: POST { prompt, platform, dbId }
     G->>AI: streamText(system + prompt)
     AI-->>G: first token (awaited before 200)
-    G-->>C: 200 text/plain — stream opens
+    G-->>C: 200 text/event-stream — stream opens
     loop each token
         AI-->>G: token
-        G-->>C: token (rendered live)
+        G-->>C: text-delta (rendered live)
     end
-    Note over G,DB: after() runs post-response
-    G->>DB: persistGeneratedCopy(dbId, platform, copy)
+    alt model finished normally
+        G-->>C: finish, [DONE]
+        Note over G,DB: after() runs post-response
+        G->>DB: persistGeneratedCopy(dbId, platform, copy)
+    else failed mid-stream
+        G-->>C: error (stable code), [DONE] — nothing saved
+    end
 ```
 
 ### Data-flow boundaries & isolation
@@ -253,7 +259,7 @@ src/
 │   ├── dashboard/                  # listing history + detail pages
 │   ├── api/
 │   │   ├── extract/route.ts        # image -> structured metadata
-│   │   └── generate/route.ts       # metadata -> text/plain listing stream
+│   │   └── generate/route.ts       # metadata -> SSE listing stream
 │   └── globals.css                 # brutalist design tokens
 ├── components/
 │   ├── listings/                   # upload-zone, metadata-form, listing-editor
@@ -263,7 +269,7 @@ src/
 └── lib/
     ├── platforms.ts                # PLATFORMS order + PLATFORM_META (single source)
     ├── types.ts                    # ProductMetadata, DirtyState, Platform
-    ├── ai/                         # extract-metadata, generate-listing (prompts)
+    ├── ai/                         # extract-metadata, generate-listing (prompts), model-error, stream-guard (client)
     ├── db/                         # Drizzle schema, validators, client
     ├── actions/                    # listings server actions (create/persist/delete)
     ├── ratelimit.ts                # Upstash fail-open limiter
@@ -294,10 +300,15 @@ Returns **413** if payload exceeds 4.5MB, **429** on daily rate limit (`RATE_LIM
 { prompt: string, platform: 'Facebook' | 'eBay' | 'Rednote', dbId: string }
 
 // Response
-text/plain — token-by-token listing copy (consumed with streamProtocol: 'text')
+text/event-stream — AI SDK UI Message Stream, consumed by useCompletion
+//   start → text-start → text-delta… → text-end → finish → [DONE]
+//   on failure after the stream opens: … → error → [DONE]
+//   errorText: 'RATE_LIMIT' | 'MODEL_UNAVAILABLE' | 'STREAM_INTERRUPTED'
 ```
 
-Each platform has its own system prompt tuned for tone (conversational English for Facebook, structured SEO for eBay, casual Mandarin for Rednote). On stream completion the copy is persisted back to the listing row.
+Anything that fails before the first token is a JSON `{ error }` with a real status: **400** invalid input, **404** listing not owned by this session, **429** / **503** from Gemini, **500** otherwise.
+
+Each platform has its own system prompt tuned for tone (conversational English for Facebook, structured SEO for eBay, casual Mandarin for Rednote). Only after a successful `finish` is the copy persisted back to the listing row.
 
 ## Design constraints
 
@@ -324,8 +335,8 @@ npx playwright test # end-to-end tests (Chromium)
 
 ## Testing & CI
 
-- **Unit** — [Vitest](https://vitest.dev) (`happy-dom`), specs in `tests/**/*.test.ts`. Covers platform config, validators, and the fail-open rate limiter.
-- **E2E** — [Playwright](https://playwright.dev) (Chromium), specs in `tests/**/*.spec.ts`. These drive the real app and make **live Gemini calls**; the dev server runs with Upstash creds blanked so the suite's uploads aren't blocked by the anonymous rate cap.
+- **Unit** — [Vitest](https://vitest.dev) (`happy-dom`), specs in `tests/**/*.test.ts`. Covers platform config, validators, the fail-open rate limiter, and the `/api/generate` SSE contract (route handler + client stream guard).
+- **E2E** — [Playwright](https://playwright.dev) (Chromium), specs in `tests/**/*.spec.ts`. These drive the real app. The generation specs (`generate-sse`, `platform-isolation`, `copy-clip`) mock both API routes; the upload, dirty-state, and dashboard specs make **live Gemini calls**; the dev server runs with Upstash creds blanked so the suite's uploads aren't blocked by the anonymous rate cap.
 
 CI runs on GitHub Actions (`.github/workflows/playwright.yml`) for every push and PR to `master`, in three sequential jobs:
 
@@ -353,4 +364,4 @@ Known trade-offs, made deliberately to ship an MVP:
 | **Cloudflare R2 object storage** | Thumbnails are currently inline base64 in Postgres — a knowingly temporary placeholder. The `originalImageKey` / `thumbnailKey` columns and the two-phase delete (R2 objects before the DB row, so a failed delete can't orphan billable objects) are already stubbed for the cutover. |
 | **Auth.js (OAuth) + anonymous claim** | Anonymous sessions work end to end; signing in should migrate a visitor's existing listings to their user id. The authenticated 20/day rate-limit tier is already implemented but currently unreachable. |
 | **Structured logging & error reporting** | Server errors go to `console.error` only — fine for a demo, not for production triage. |
-| **Deterministic e2e** | The Playwright suite makes live Gemini calls, which makes CI slower and occasionally flaky on model quota. |
+| **Deterministic e2e** | Some Playwright specs still make live Gemini calls, which makes CI slower and occasionally flaky on model quota. |
